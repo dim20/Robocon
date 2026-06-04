@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Robot Arm Control</title>
+    <style>
+        body {
+            font-family: Arial;
+            max-width: 600px;
+            margin: 30px auto;
+            padding: 0 20px;
+        }
+        h1 { color: #333; }
+        .card {
+            border: 1px solid #ccc;
+            padding: 15px;
+            margin-bottom: 15px;
+            border-radius: 5px;
+        }
+        .card h2 {
+            font-size: 14px;
+            color: #666;
+            margin: 0 0 10px 0;
+            text-transform: uppercase;
+        }
+        button {
+            padding: 8px 20px;
+            border: none;
+            border-radius: 4px;
+            background: #4a90d9;
+            color: white;
+            cursor: pointer;
+        }
+        button:hover { background: #357abd; }
+        button.success { background: #5cb85c; }
+        button.success:hover { background: #449d44; }
+        .slider-row {
+            display: flex;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+        .slider-row label { width: 100px; font-weight: bold; }
+        .slider-row input[type="range"] { flex: 1; }
+        .slider-row span { width: 60px; text-align: right; }
+        .console {
+            background: #1a1a1a;
+            color: #00ff00;
+            padding: 10px;
+            height: 200px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 12px;
+            border-radius: 3px;
+        }
+        .console .sent { color: #4a90d9; }
+        .console .recv { color: #00ff00; }
+        .console .err { color: #ff4444; }
+        .gcode-row {
+            display: flex;
+            gap: 8px;
+            margin-top: 10px;
+        }
+        .gcode-row input {
+            flex: 1;
+            padding: 8px;
+            border: 1px solid #ccc;
+            border-radius: 3px;
+            font-family: monospace;
+        }
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 10px;
+        }
+        .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: red;
+        }
+        .dot.green { background: green; }
+        .seq-list {
+            list-style: none;
+            padding: 0;
+            margin: 10px 0;
+            max-height: 150px;
+            overflow-y: auto;
+            border: 1px solid #ddd;
+            border-radius: 3px;
+        }
+        .seq-list li {
+            padding: 6px 10px;
+            border-bottom: 1px solid #eee;
+            display: flex;
+            justify-content: space-between;
+            font-family: monospace;
+            font-size: 13px;
+        }
+        .seq-list li button {
+            padding: 2px 8px;
+            font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Robot Arm Control</h1>
+
+    <div class="status">
+        <div class="dot" id="dot"></div>
+        <span id="statusText">Disconnected</span>
+        <button onclick="toggleConnect()" id="connBtn">Connect</button>
+    </div>
+
+    <div class="card">
+        <h2>Sliders</h2>
+        <div class="slider-row">
+            <label>Height (X)</label>
+            <input type="range" id="sX" min="0" max="700" value="0" oninput="onSlider('x')">
+            <span id="vX">0.0</span>
+        </div>
+        <div class="slider-row">
+            <label>Base (Y)</label>
+            <input type="range" id="sY" min="0" max="700" value="0" oninput="onSlider('y')">
+            <span id="vY">0.0</span>
+        </div>
+        <div class="slider-row">
+            <label>Gripper (Z)</label>
+            <input type="range" id="sZ" min="0" max="700" value="0" oninput="onSlider('z')">
+            <span id="vZ">0.0</span>
+        </div>
+        <div style="margin-top: 10px;">
+            Speed: <input type="text" id="speedInput" value="1000" style="width: 60px; padding: 4px; border: 1px solid #ccc; border-radius: 3px;">
+        </div>
+        <button class="success" onclick="home()">Home</button>
+        <button onclick="move()">Move</button>
+    </div>
+
+    <div class="card">
+        <h2>Sequence</h2>
+        <button onclick="addStep()">Add Current Position</button>
+        <button onclick="runSeq()" id="runBtn" disabled>Run All</button>
+        <button onclick="saveSeq()">Save</button>
+        <button onclick="clearSeq()">Clear</button>
+        <ul class="seq-list" id="seqList"></ul>
+    </div>
+
+    <div class="card">
+        <h2>Serial Console</h2>
+        <div class="console" id="console"></div>
+        <div class="gcode-row">
+            <input id="gcodeIn" placeholder="G-code command (e.g. G28, M114)" onkeydown="if(event.key==='Enter')sendGcode()">
+            <button onclick="sendGcode()">Send</button>
+        </div>
+    </div>
+
+<script>
+var connected = false;
+var moving = false;
+var seqSteps = [];
+
+function log(msg, type) {
+    var c = document.getElementById("console");
+    var div = document.createElement("div");
+    div.className = type || "";
+    div.textContent = msg;
+    c.appendChild(div);
+    c.scrollTop = c.scrollHeight;
+}
+
+function api(url, method, body) {
+    var opts = {method: method, headers: {"Content-Type": "application/json"}};
+    if (body) opts.body = JSON.stringify(body);
+    return fetch(url, opts).then(function(r) { return r.json(); });
+}
+
+function toggleConnect() {
+    if (connected) {
+        api("/api/disconnect", "POST").then(function() {
+            connected = false;
+            updateStatus();
+        });
+    } else {
+        log("Connecting...", "");
+        api("/api/connect", "POST").then(function(r) {
+            if (r.status === "ok") {
+                connected = true;
+                updateStatus();
+                log("Connected to " + r.port, "recv");
+            } else {
+                log("Connection failed: " + (r.message || "no reply"), "err");
+            }
+        }).catch(function(e) {
+            log("Connection error: " + e.message, "err");
+        });
+    }
+}
+
+function updateStatus() {
+    document.getElementById("dot").className = connected ? "dot green" : "dot";
+    document.getElementById("statusText").textContent = connected ? "Connected" : "Disconnected";
+    document.getElementById("connBtn").textContent = connected ? "Disconnect" : "Connect";
+}
+
+function onSlider(axis) {
+    var v = parseInt(document.getElementById("s" + axis.toUpperCase()).value);
+    var scales = {x: 100/700, y: 30/700, z: 100/700};
+    document.getElementById("v" + axis.toUpperCase()).textContent = (v * scales[axis]).toFixed(1);
+}
+
+function home() {
+    if (!connected) return;
+    log("> G28", "sent");
+    api("/api/home", "POST").then(function(r) {
+        if (r.status === "ok") {
+            document.getElementById("sX").value = 700;
+            document.getElementById("sY").value = 0;
+            document.getElementById("sZ").value = 0;
+            onSlider("x"); onSlider("y"); onSlider("z");
+            log("< Homed", "recv");
+        } else {
+            log("< Error homing", "err");
+        }
+    });
+}
+
+function move() {
+    if (moving || !connected) return;
+    var x = parseInt(document.getElementById("sX").value);
+    var y = parseInt(document.getElementById("sY").value);
+    var z = parseInt(document.getElementById("sZ").value);
+    var spd = parseInt(document.getElementById("speedInput").value) || 1000;
+    log("> G0 X" + (x-700) + " Y" + (-y) + " Z" + (-z) + " F" + spd, "sent");
+    moving = true;
+    api("/api/move", "POST", {x: x, y: y, z: z, speed: spd}).then(function(r) {
+        moving = false;
+        if (r.status === "ok") {
+            log("< OK", "recv");
+        } else {
+            log("< Error", "err");
+        }
+    });
+}
+
+function sendGcode() {
+    var cmd = document.getElementById("gcodeIn").value.trim();
+    if (!cmd) return;
+    log("> " + cmd, "sent");
+    api("/api/gcode", "POST", {cmd: cmd}).then(function(r) {
+        if (r.status === "ok" && r.response) {
+            log("< " + r.response, "recv");
+        } else if (r.status === "error") {
+            log("< Error", "err");
+        }
+    });
+    document.getElementById("gcodeIn").value = "";
+}
+
+function addStep() {
+    seqSteps.push({
+        x: parseInt(document.getElementById("sX").value),
+        y: parseInt(document.getElementById("sY").value),
+        z: parseInt(document.getElementById("sZ").value)
+    });
+    renderSeq();
+}
+
+function renderSeq() {
+    var list = document.getElementById("seqList");
+    list.innerHTML = "";
+    for (var i = 0; i < seqSteps.length; i++) {
+        var s = seqSteps[i];
+        var li = document.createElement("li");
+        li.innerHTML = "<span>" + (i+1) + ". X=" + s.x + " Y=" + s.y + " Z=" + s.z + "</span>";
+        var btn = document.createElement("button");
+        btn.textContent = "x";
+        btn.onclick = (function(idx) { return function() { seqSteps.splice(idx, 1); renderSeq(); }; })(i);
+        li.appendChild(btn);
+        list.appendChild(li);
+    }
+    document.getElementById("runBtn").disabled = seqSteps.length === 0;
+}
+
+function clearSeq() {
+    seqSteps = [];
+    renderSeq();
+}
+
+function saveSeq() {
+    localStorage.setItem("seq", JSON.stringify(seqSteps));
+    log("Sequence saved (" + seqSteps.length + " steps)", "recv");
+}
+
+function runSeq() {
+    if (!connected || seqSteps.length === 0) return;
+    var spd = parseInt(document.getElementById("speedInput").value) || 1000;
+    log("Running sequence (" + seqSteps.length + " steps)...", "");
+    function runStep(i) {
+        if (i >= seqSteps.length) {
+            log("Sequence done", "recv");
+            return;
+        }
+        var s = seqSteps[i];
+        api("/api/move", "POST", {x: s.x, y: s.y, z: s.z, speed: spd}).then(function(r) {
+            if (r.status === "ok") {
+                log("Step " + (i+1) + ": OK", "recv");
+                runStep(i + 1);
+            } else {
+                log("Step " + (i+1) + ": Error", "err");
+            }
+        });
+    }
+    runStep(0);
+}
+
+var saved = localStorage.getItem("seq");
+if (saved) {
+    try { seqSteps = JSON.parse(saved); renderSeq(); } catch(e) {}
+}
+</script>
+</body>
+</html>
